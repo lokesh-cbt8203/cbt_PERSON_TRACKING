@@ -95,471 +95,11 @@ try:
 except Exception:
     YOLO = None
 
-# --- ByteTrack (self-contained implementation) ---
+# --- DeepSORT (deep-sort-realtime) ---
 try:
-    from scipy.optimize import linear_sum_assignment as _linear_sum_assignment
-    _SCIPY_OK = True
-except ImportError:
-    _SCIPY_OK = False
-
-    def _linear_sum_assignment(cost_matrix):
-        """Greedy fallback when scipy is unavailable."""
-        cost = np.array(cost_matrix, dtype=np.float64)
-        rows, cols = cost.shape
-        row_idx, col_idx = [], []
-        used_r, used_c = set(), set()
-        flat = [(cost[r, c], r, c) for r in range(rows) for c in range(cols)]
-        flat.sort(key=lambda x: x[0])
-        for _, r, c in flat:
-            if r in used_r or c in used_c:
-                continue
-            row_idx.append(r)
-            col_idx.append(c)
-            used_r.add(r)
-            used_c.add(c)
-        return np.array(row_idx, dtype=int), np.array(col_idx, dtype=int)
-
-
-class _KalmanFilterXYAH:
-    """Simple Kalman filter for bounding box tracking in (cx, cy, aspect, h) space.
-
-    State vector: [cx, cy, a, h, vx, vy, va, vh]
-    Measurement:  [cx, cy, a, h]
-    """
-
-    _motion_mat = np.eye(8, dtype=np.float64)
-    for _i in range(4):
-        _motion_mat[_i, _i + 4] = 1.0
-
-    _update_mat = np.eye(4, 8, dtype=np.float64)
-
-    _std_weight_position = 1.0 / 20.0
-    _std_weight_velocity = 1.0 / 160.0
-
-    def initiate(self, measurement: np.ndarray):
-        mean = np.zeros(8, dtype=np.float64)
-        mean[:4] = measurement
-        std = [
-            2 * self._std_weight_position * measurement[3],
-            2 * self._std_weight_position * measurement[3],
-            1e-2,
-            2 * self._std_weight_position * measurement[3],
-            10 * self._std_weight_velocity * measurement[3],
-            10 * self._std_weight_velocity * measurement[3],
-            1e-5,
-            10 * self._std_weight_velocity * measurement[3],
-        ]
-        covariance = np.diag(np.square(std))
-        return mean, covariance
-
-    def predict(self, mean, covariance):
-        std = [
-            self._std_weight_position * mean[3],
-            self._std_weight_position * mean[3],
-            1e-2,
-            self._std_weight_position * mean[3],
-            self._std_weight_velocity * mean[3],
-            self._std_weight_velocity * mean[3],
-            1e-5,
-            self._std_weight_velocity * mean[3],
-        ]
-        motion_cov = np.diag(np.square(std))
-        mean = self._motion_mat @ mean
-        covariance = self._motion_mat @ covariance @ self._motion_mat.T + motion_cov
-        return mean, covariance
-
-    def project(self, mean, covariance):
-        std = [
-            self._std_weight_position * mean[3],
-            self._std_weight_position * mean[3],
-            1e-1,
-            self._std_weight_position * mean[3],
-        ]
-        innovation_cov = np.diag(np.square(std))
-        mean_proj = self._update_mat @ mean
-        cov_proj = self._update_mat @ covariance @ self._update_mat.T + innovation_cov
-        return mean_proj, cov_proj
-
-    def update(self, mean, covariance, measurement):
-        proj_mean, proj_cov = self.project(mean, covariance)
-        kalman_gain = np.linalg.solve(
-            proj_cov, (self._update_mat @ covariance.T)
-        ).T
-        innovation = measurement - proj_mean
-        new_mean = mean + kalman_gain @ innovation
-        new_cov = covariance - kalman_gain @ proj_cov @ kalman_gain.T
-        return new_mean, new_cov
-
-
-def _tlbr_to_xyah(tlbr):
-    """Convert [x1,y1,x2,y2] to [cx, cy, aspect_ratio, height]."""
-    x1, y1, x2, y2 = map(float, tlbr[:4])
-    w = x2 - x1
-    h = y2 - y1
-    cx = x1 + w / 2.0
-    cy = y1 + h / 2.0
-    a = w / max(h, 1e-6)
-    return np.array([cx, cy, a, h], dtype=np.float64)
-
-
-def _xyah_to_tlbr(xyah):
-    """Convert [cx, cy, aspect_ratio, height] to [x1,y1,x2,y2]."""
-    cx, cy, a, h = map(float, xyah[:4])
-    w = a * h
-    return np.array([cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2], dtype=np.float64)
-
-
-class _TrackState:
-    New = 0
-    Tracked = 1
-    Lost = 2
-    Removed = 3
-
-
-class STrack:
-    """Single track in ByteTrack."""
-
-    _count = 0
-
-    @staticmethod
-    def _next_id():
-        STrack._count += 1
-        return STrack._count
-
-    @staticmethod
-    def reset_id():
-        STrack._count = 0
-
-    def __init__(self, tlbr, score, n_init=3):
-        self._tlbr = np.asarray(tlbr, dtype=np.float64)[:4]
-        self.score = float(score)
-        self.det_conf = float(score)
-
-        self.track_id = 0  # assigned on activation
-        self.state = _TrackState.New
-        self.is_activated = False
-
-        self.frame_id = 0
-        self.start_frame = 0
-        self.tracklet_len = 0
-
-        self._n_init = int(n_init)
-        self._hits = 0
-
-        self._kf = _KalmanFilterXYAH()
-        self._mean = None
-        self._cov = None
-
-    # --- Interface methods (compatible with DeepSORT/FallbackTrack) ---
-
-    def is_confirmed(self) -> bool:
-        return self.state == _TrackState.Tracked and self._hits >= self._n_init
-
-    def to_tlbr(self):
-        if self._mean is not None:
-            return _xyah_to_tlbr(self._mean[:4])
-        return self._tlbr.copy()
-
-    # --- Lifecycle ---
-
-    def activate(self, frame_id):
-        self.track_id = STrack._next_id()
-        xyah = _tlbr_to_xyah(self._tlbr)
-        self._mean, self._cov = self._kf.initiate(xyah)
-        self.tracklet_len = 0
-        self.state = _TrackState.Tracked
-        self.is_activated = True
-        self.frame_id = frame_id
-        self.start_frame = frame_id
-        self._hits = 1
-
-    def re_activate(self, new_track, frame_id, new_id=False):
-        xyah = _tlbr_to_xyah(new_track._tlbr)
-        self._mean, self._cov = self._kf.update(self._mean, self._cov, xyah)
-        self.tracklet_len = 0
-        self.state = _TrackState.Tracked
-        self.is_activated = True
-        self.frame_id = frame_id
-        self.score = new_track.score
-        self.det_conf = new_track.det_conf
-        self._hits += 1
-        if new_id:
-            self.track_id = STrack._next_id()
-
-    def predict(self):
-        if self._mean is not None:
-            self._mean, self._cov = self._kf.predict(self._mean, self._cov)
-
-    def update(self, new_track, frame_id):
-        self.frame_id = frame_id
-        self.tracklet_len += 1
-        xyah = _tlbr_to_xyah(new_track._tlbr)
-        self._mean, self._cov = self._kf.update(self._mean, self._cov, xyah)
-        self.state = _TrackState.Tracked
-        self.is_activated = True
-        self.score = new_track.score
-        self.det_conf = new_track.det_conf
-        self._hits += 1
-
-    def mark_lost(self):
-        self.state = _TrackState.Lost
-
-    def mark_removed(self):
-        self.state = _TrackState.Removed
-
-
-def _ious_matrix(atlbrs, btlbrs):
-    """Compute IoU matrix between two sets of tlbr boxes."""
-    if len(atlbrs) == 0 or len(btlbrs) == 0:
-        return np.zeros((len(atlbrs), len(btlbrs)), dtype=np.float64)
-
-    a = np.asarray(atlbrs, dtype=np.float64)
-    b = np.asarray(btlbrs, dtype=np.float64)
-
-    ax1 = a[:, 0:1]
-    ay1 = a[:, 1:2]
-    ax2 = a[:, 2:3]
-    ay2 = a[:, 3:4]
-
-    bx1 = b[:, 0:1].T
-    by1 = b[:, 1:2].T
-    bx2 = b[:, 2:3].T
-    by2 = b[:, 3:4].T
-
-    inter_x1 = np.maximum(ax1, bx1)
-    inter_y1 = np.maximum(ay1, by1)
-    inter_x2 = np.minimum(ax2, bx2)
-    inter_y2 = np.minimum(ay2, by2)
-
-    inter = np.maximum(0, inter_x2 - inter_x1) * np.maximum(0, inter_y2 - inter_y1)
-    area_a = (ax2 - ax1) * (ay2 - ay1)
-    area_b = (bx2 - bx1) * (by2 - by1)
-    union = area_a + area_b - inter
-    return np.where(union > 0, inter / union, 0.0)
-
-
-def _linear_assignment(cost_matrix, thresh):
-    """Run Hungarian matching and filter by threshold."""
-    if cost_matrix.size == 0:
-        return (
-            np.empty((0, 2), dtype=int),
-            list(range(cost_matrix.shape[0])),
-            list(range(cost_matrix.shape[1])),
-        )
-
-    row_idx, col_idx = _linear_sum_assignment(cost_matrix)
-    matches, unmatched_a, unmatched_b = [], [], []
-    for r, c in zip(row_idx, col_idx):
-        if cost_matrix[r, c] > thresh:
-            unmatched_a.append(r)
-            unmatched_b.append(c)
-        else:
-            matches.append([r, c])
-
-    ua = set(r for r, _ in matches)
-    ub = set(c for _, c in matches)
-    for i in range(cost_matrix.shape[0]):
-        if i not in ua and i not in set(unmatched_a):
-            unmatched_a.append(i)
-    for j in range(cost_matrix.shape[1]):
-        if j not in ub and j not in set(unmatched_b):
-            unmatched_b.append(j)
-
-    return np.array(matches, dtype=int).reshape(-1, 2) if matches else np.empty((0, 2), dtype=int), unmatched_a, unmatched_b
-
-
-class ByteTracker:
-    """ByteTrack multi-object tracker.
-
-    Two-stage association:
-      Stage 1: match high-confidence detections to existing tracks (IoU)
-      Stage 2: match remaining (unmatched) tracks to low-confidence detections (IoU)
-
-    This keeps tracks alive even when detection confidence drops temporarily
-    (occlusion, blur, lighting changes).
-    """
-
-    def __init__(
-        self,
-        track_thresh: float = 0.5,
-        track_buffer: int = 30,
-        match_thresh: float = 0.8,
-        n_init: int = 3,
-    ):
-        self.track_thresh = float(track_thresh)
-        self.track_buffer = int(track_buffer)
-        self.match_thresh = float(match_thresh)
-        self.n_init = int(n_init)
-
-        self.frame_id = 0
-        self.tracked_stracks: list = []
-        self.lost_stracks: list = []
-        self.removed_stracks: list = []
-
-    def update(self, det_tlbr_scores):
-        """Update tracker with new detections.
-
-        Args:
-            det_tlbr_scores: list of (x1, y1, x2, y2, score) or Nx5 array.
-
-        Returns:
-            List of active STrack objects (confirmed tracks).
-        """
-        self.frame_id += 1
-
-        # Parse detections
-        if len(det_tlbr_scores) == 0:
-            dets = np.empty((0, 5), dtype=np.float64)
-        else:
-            dets = np.asarray(det_tlbr_scores, dtype=np.float64)
-            if dets.ndim == 1:
-                dets = dets.reshape(1, -1)
-
-        scores = dets[:, 4] if len(dets) > 0 else np.array([], dtype=np.float64)
-
-        # Split into high-confidence and low-confidence detections
-        remain_inds = scores > self.track_thresh
-        inds_low = scores > 0.1
-        inds_high = scores < self.track_thresh
-        inds_second = np.logical_and(inds_low, inds_high)
-
-        dets_high = dets[remain_inds]
-        dets_second = dets[inds_second]
-
-        # Create STrack objects for detections
-        detections_high = [STrack(d[:4], d[4], n_init=self.n_init) for d in dets_high] if len(dets_high) > 0 else []
-        detections_second = [STrack(d[:4], d[4], n_init=self.n_init) for d in dets_second] if len(dets_second) > 0 else []
-
-        # Split existing tracks
-        unconfirmed = []
-        tracked_stracks = []
-        for t in self.tracked_stracks:
-            if not t.is_activated:
-                unconfirmed.append(t)
-            else:
-                tracked_stracks.append(t)
-
-        # Combine tracked and lost for pool
-        strack_pool = tracked_stracks + self.lost_stracks
-
-        # Predict positions
-        for t in strack_pool:
-            t.predict()
-        for t in unconfirmed:
-            t.predict()
-
-        # --- Stage 1: High-confidence detections vs strack_pool ---
-        if len(strack_pool) > 0 and len(detections_high) > 0:
-            iou_mat = _ious_matrix(
-                [t.to_tlbr() for t in strack_pool],
-                [d.to_tlbr() for d in detections_high],
-            )
-            cost = 1.0 - iou_mat
-            matches, u_track, u_det = _linear_assignment(cost, thresh=self.match_thresh)
-        else:
-            matches = np.empty((0, 2), dtype=int)
-            u_track = list(range(len(strack_pool)))
-            u_det = list(range(len(detections_high)))
-
-        activated_stracks = []
-        refind_stracks = []
-
-        for m in matches:
-            track = strack_pool[m[0]]
-            det = detections_high[m[1]]
-            if track.state == _TrackState.Tracked:
-                track.update(det, self.frame_id)
-                activated_stracks.append(track)
-            else:
-                track.re_activate(det, self.frame_id, new_id=False)
-                refind_stracks.append(track)
-
-        # --- Stage 2: Low-confidence detections vs remaining tracks ---
-        r_tracked = [strack_pool[i] for i in u_track if strack_pool[i].state == _TrackState.Tracked]
-
-        if len(r_tracked) > 0 and len(detections_second) > 0:
-            iou_mat2 = _ious_matrix(
-                [t.to_tlbr() for t in r_tracked],
-                [d.to_tlbr() for d in detections_second],
-            )
-            cost2 = 1.0 - iou_mat2
-            matches2, u_track2, _ = _linear_assignment(cost2, thresh=0.5)
-        else:
-            matches2 = np.empty((0, 2), dtype=int)
-            u_track2 = list(range(len(r_tracked)))
-
-        for m in matches2:
-            track = r_tracked[m[0]]
-            det = detections_second[m[1]]
-            if track.state == _TrackState.Tracked:
-                track.update(det, self.frame_id)
-                activated_stracks.append(track)
-            else:
-                track.re_activate(det, self.frame_id, new_id=False)
-                refind_stracks.append(track)
-
-        for i in u_track2:
-            track = r_tracked[i]
-            if not track.state == _TrackState.Lost:
-                track.mark_lost()
-
-        # --- Unconfirmed tracks vs remaining high-confidence detections ---
-        detections_remain = [detections_high[i] for i in u_det]
-
-        if len(unconfirmed) > 0 and len(detections_remain) > 0:
-            iou_mat3 = _ious_matrix(
-                [t.to_tlbr() for t in unconfirmed],
-                [d.to_tlbr() for d in detections_remain],
-            )
-            cost3 = 1.0 - iou_mat3
-            matches3, u_unconf, u_det_remain = _linear_assignment(cost3, thresh=0.7)
-        else:
-            matches3 = np.empty((0, 2), dtype=int)
-            u_unconf = list(range(len(unconfirmed)))
-            u_det_remain = list(range(len(detections_remain)))
-
-        for m in matches3:
-            track = unconfirmed[m[0]]
-            det = detections_remain[m[1]]
-            track.update(det, self.frame_id)
-            activated_stracks.append(track)
-
-        for i in u_unconf:
-            track = unconfirmed[i]
-            track.mark_removed()
-
-        # --- New tracks from remaining unmatched high-confidence detections ---
-        for i in u_det_remain:
-            track = detections_remain[i]
-            if track.score < self.track_thresh:
-                continue
-            track.activate(self.frame_id)
-            activated_stracks.append(track)
-
-        # --- Remove old lost tracks ---
-        for track in self.lost_stracks:
-            if self.frame_id - track.frame_id > self.track_buffer:
-                track.mark_removed()
-
-        # --- Update state ---
-        self.tracked_stracks = [
-            t for t in (activated_stracks + refind_stracks + [t for t in self.tracked_stracks if t not in activated_stracks and t not in refind_stracks and t.state == _TrackState.Tracked])
-            if t.state == _TrackState.Tracked
-        ]
-        self.lost_stracks = [
-            t for t in (self.lost_stracks + [t for t in strack_pool if t.state == _TrackState.Lost])
-            if t.state == _TrackState.Lost and t not in self.tracked_stracks
-        ]
-        self.removed_stracks = [
-            t for t in self.removed_stracks
-            if t.state == _TrackState.Removed
-        ]
-        # keep removed list bounded
-        if len(self.removed_stracks) > 1000:
-            self.removed_stracks = self.removed_stracks[-500:]
-
-        # Return all tracked (confirmed + unconfirmed for n_init filtering downstream)
-        return self.tracked_stracks + [t for t in activated_stracks if t not in self.tracked_stracks]
+    from deep_sort_realtime.deepsort_tracker import DeepSort
+except Exception:
+    DeepSort = None
 
 # --- TorchReID ---
 try:
@@ -614,7 +154,7 @@ _yolo_lock = threading.Lock()
 reid_lock = threading.Lock()
 back_proj_lock = threading.Lock()
 
-# Fallback IoU tracker params (used only when ByteTrack is disabled/unavailable)
+# Fallback IoU tracker params (used only when DeepSORT is disabled/unavailable)
 FALLBACK_IOU_THRESH = 0.30
 
 # ===== NEW: back-side / no-face matching embedding =====
@@ -1658,24 +1198,31 @@ def init_models(args):
         face_provider=args.face_provider,
     )
 
-    byte_tracker = None
-    if args.use_bytetrack:
+    deep = None
+    if DeepSort is not None and args.use_deepsort:
         try:
-            byte_tracker = ByteTracker(
-                track_thresh=float(getattr(args, 'bt_track_thresh', 0.5)),
-                track_buffer=int(getattr(args, 'bt_track_buffer', 30)),
-                match_thresh=float(getattr(args, 'bt_match_thresh', 0.8)),
+            deep = DeepSort(
+                max_age=args.max_age,
                 n_init=args.n_init,
+                nn_budget=args.nn_budget,
+                max_cosine_distance=args.tracker_max_cosine,
+                nms_max_overlap=args.tracker_nms_overlap,
+                embedder="torchreid",
+                embedder_gpu=gpu,
+                half=(gpu and args.half),
+                bgr=True,
             )
-            print("[INIT] ByteTrack ready")
+            print("[INIT] DeepSORT ready")
         except Exception as e:
-            print("[WARN] ByteTrack init failed, fallback to IoU tracker:", e)
-            byte_tracker = None
+            print("[WARN] DeepSORT init failed, fallback to IoU tracker:", e)
+            deep = None
+    elif args.use_deepsort:
+        print("[WARN] deep-sort-realtime not installed; tracking disabled")
 
-    if byte_tracker is None:
-        print("[INIT] Using fallback IoU tracker (stable IDs without ByteTrack).")
+    if deep is None:
+        print("[INIT] Using fallback IoU tracker (stable IDs without DeepSORT).")
 
-    return yolo, reid_extractors, face_app, byte_tracker
+    return yolo, reid_extractors, face_app, deep
 
 
 def parse_args():
@@ -1836,12 +1383,12 @@ def parse_args():
     ap.add_argument("--min-box-wh", type=int, default=40)
 
     # Tracking
-    ap.add_argument("--use-bytetrack", action="store_true", help="Enable ByteTrack tracking (two-stage association).")
+    ap.add_argument("--use-deepsort", action="store_true", help="Enable DeepSORT tracking.")
     ap.add_argument("--max-age", type=int, default=25)
     ap.add_argument("--n-init", type=int, default=3)
-    ap.add_argument("--bt-track-thresh", type=float, default=0.5, help="ByteTrack: high-confidence detection threshold (detections above this go to stage-1).")
-    ap.add_argument("--bt-match-thresh", type=float, default=0.8, help="ByteTrack: IoU matching threshold for stage-1 association.")
-    ap.add_argument("--bt-track-buffer", type=int, default=30, help="ByteTrack: number of frames to keep lost tracks before removal.")
+    ap.add_argument("--nn-budget", type=int, default=200)
+    ap.add_argument("--tracker-max-cosine", type=float, default=0.4)
+    ap.add_argument("--tracker-nms-overlap", type=float, default=1.0)
 
     # Embedders
     ap.add_argument("--reid-model", default="osnet_x0_25", help="Single TorchReID model (legacy).")
@@ -3143,7 +2690,7 @@ def process_one_frame(
     yolo,
     reid_extractors: List[TorchreidExtractor],
     face_app,
-    byte_tracker,
+    deep_tracker,
     fallback_tracker: Optional[SimpleIoUTracker],
     gallery: TwoStageGallery,
     args,
@@ -3328,15 +2875,12 @@ def process_one_frame(
 
     # Tracking
     tracks = []
-    if byte_tracker is not None:
-        # ByteTrack expects detections as [x1, y1, x2, y2, score]
-        dets_bt = []
-        for x, y, w, h, cf in tlwh_conf:
-            dets_bt.append([float(x), float(y), float(x + w), float(y + h), float(cf)])
+    if deep_tracker is not None:
+        dets_dsrt = [([float(x), float(y), float(w), float(h)], float(cf), 0) for x, y, w, h, cf in tlwh_conf]
         try:
-            tracks = byte_tracker.update(dets_bt) if dets_bt else byte_tracker.update([])
+            tracks = deep_tracker.update_tracks(dets_dsrt, frame=frame) if dets_dsrt else deep_tracker.update_tracks([], frame=frame)
         except Exception as e:
-            print(f"[SRC {sid}] ByteTrack update error:", e)
+            print(f"[SRC {sid}] DeepSORT update error:", e)
             tracks = []
     else:
         if fallback_tracker is None:
@@ -4082,7 +3626,7 @@ def processor_thread(
     yolo,
     reid_extractors: List[TorchreidExtractor],
     face_app,
-    byte_tracker,
+    deep_tracker,
     gallery_ref: Dict[str, object],
     args,
     room_id: str,
@@ -4097,7 +3641,7 @@ def processor_thread(
     feat_state: Dict[int, Dict] = {}
     name_registry: Dict[str, Dict] = {}
 
-    fallback_tracker = None if byte_tracker is not None else SimpleIoUTracker(
+    fallback_tracker = None if deep_tracker is not None else SimpleIoUTracker(
         max_age=args.max_age,
         n_init=args.n_init,
         iou_threshold=FALLBACK_IOU_THRESH,
@@ -4173,7 +3717,7 @@ def processor_thread(
             identity_state.clear()
             feat_state.clear()
             name_registry.clear()
-            if byte_tracker is None:
+            if deep_tracker is None:
                 fallback_tracker = SimpleIoUTracker(
                     max_age=args.max_age,
                     n_init=args.n_init,
@@ -4198,7 +3742,7 @@ def processor_thread(
             yolo=yolo,
             reid_extractors=reid_extractors,
             face_app=face_app,
-            byte_tracker=byte_tracker,
+            deep_tracker=deep_tracker,
             fallback_tracker=fallback_tracker,
             gallery=gallery,
             args=args,
@@ -4310,7 +3854,7 @@ def main():
     else:
         raise SystemExit("This script version is DB-first. Use: --use-db --db-url ...")
 
-    yolo, reid_extractors, face_app, byte_tracker = init_models(args)
+    yolo, reid_extractors, face_app, deep_tracker = init_models(args)
 
     streams: List[Tuple[int, VideoStream]] = []
     for i, src in enumerate(args.src):
@@ -4474,7 +4018,7 @@ def main():
                 yolo,
                 reid_extractors,
                 face_app,
-                byte_tracker,
+                deep_tracker,
                 gallery_ref,
                 args,
                 sid_to_room.get(int(sid), f"c{int(sid)+1}"),
